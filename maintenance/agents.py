@@ -29,6 +29,7 @@ PLANNER = """Choose the release to adopt: the newest whose probe status is not "
 a failed attempt you may instead choose an earlier verified release if the newest cannot be supported.
 If its dependency-only probe passed, no source change is required, so "changes" must be empty. If it
 failed, find the root cause by comparing the library source, and list only the files that must change.
+requirements.txt is updated automatically, so never list it. Only these files may be listed: {editable}.
 Return only JSON: {"release":"<source SHA>","reason":"<why, under 80 words>",
 "changes":[{"path":"<exact path>","reason":"<cause and intended fix>"}]}"""
 IMPLEMENTER = """Read plan.json, inspect each planned file, and implement exactly that plan with minimal
@@ -62,7 +63,7 @@ def ask(cli, context, role, task, validate):
             print(f"{role}: {json.dumps(answer, indent=2)}")
             return answer
         except (ValueError, KeyError, TypeError, AttributeError) as exc:
-            print(f"{role} answer rejected: {exc}")
+            print(f"{role} answer rejected: {exc}\n{json.dumps(text[-4000:])}", flush=True)
             feedback = f"\nYour previous answer was rejected: {str(exc)[:200]}. Inspect the files and try again."
     raise SystemExit(f"{role} returned two invalid answers")
 
@@ -102,7 +103,7 @@ def main():
         (context / path).write_text(text)
 
     cli = install_cli()
-    plan = ask(cli, context, "planner", PLANNER,
+    plan = ask(cli, context, "planner", PLANNER.replace("{editable}", ", ".join(source)),
                lambda answer: check_plan(answer, evidence, probe, previous, source))
     edits = []
     if plan["changes"]:

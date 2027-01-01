@@ -147,7 +147,9 @@ def sources():
 def check_changes(changes, source):
     require(isinstance(changes, list) and len(changes) <= 10, "Invalid change plan")
     paths = [c["path"] for c in changes]
-    require(len(set(paths)) == len(paths) and all(p in source for p in paths), "Plan leaves the production source")
+    outside = [p for p in paths if p not in source]
+    require(not outside, f"These files may not be changed: {outside}")
+    require(len(set(paths)) == len(paths), "A file is planned twice")
     require(all(isinstance(c["reason"], str) and c["reason"].strip() for c in changes), "Missing change rationale")
     return paths
 
