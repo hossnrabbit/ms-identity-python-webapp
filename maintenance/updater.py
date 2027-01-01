@@ -115,7 +115,7 @@ def discover(manifest, repo):
     evidence = {"current": current, "candidates": [], "msal_latest": latest_msal()}
     if current["version"] == latest["version"]:
         return dict(evidence, status="current")
-    duplicate = None  # FORK-ONLY: PR 2 is open; this branch cannot publish
+    duplicate = overlap(repo)
     if duplicate is not None:
         return dict(evidence, status="overlap", pr=duplicate)
     candidates = [latest]

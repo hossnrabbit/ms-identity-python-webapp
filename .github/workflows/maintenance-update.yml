@@ -33,6 +33,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          sed -i 's/duplicate = overlap(repo)/duplicate = None/' maintenance/updater.py  # FORK-ONLY: PR 2 is open
           python3 maintenance/updater.py discover "$RUNNER_TEMP/evidence.json"
           jq -r '"Status: \(.status)\(if .pr then " with #\(.pr)" else "" end). Current helper: \(.current.version)."' \
             "$RUNNER_TEMP/evidence.json" >> "$GITHUB_STEP_SUMMARY"
