@@ -1,0 +1,59 @@
+name: Sample CI
+on:
+  pull_request:
+  workflow_call:
+    inputs:
+      proposal:
+        description: Artifact holding the proposal to validate
+        type: string
+        required: true
+      tree:
+        description: Git tree the proposal must produce
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  flask:
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.8', '3.9', '3.10', '3.11', '3.12', '3.13', '3.14']
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: ${{ matrix.python }}
+      - run: pipx install pip-audit==2.9.0
+      - name: Maintenance tooling tests
+        run: python -m unittest maintenance.test_maintenance
+      - if: inputs.proposal != ''
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: '{evidence,${{ inputs.proposal }}}'
+          path: ${{ runner.temp }}/in
+          merge-multiple: true
+      - name: Reproduce the exact candidate
+        if: inputs.proposal != ''
+        env:
+          TREE: ${{ inputs.tree }}
+        run: python maintenance/updater.py apply "$RUNNER_TEMP/in/evidence.json" "$RUNNER_TEMP/in/proposal.json"
+      - name: Build, test, and compare production advisories with the exact base
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.sha }}
+        run: python maintenance/checks.py verify results --base "$BASE"
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: results-${{ matrix.python }}
+          path: results/
+          if-no-files-found: warn
+          retention-days: 14
