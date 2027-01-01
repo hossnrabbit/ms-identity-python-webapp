@@ -92,6 +92,10 @@ jobs:
         run: >-
           python3 maintenance/agents.py "$RUNNER_TEMP/in/evidence/evidence.json"
           "$RUNNER_TEMP/in/probe" "$RUNNER_TEMP/proposal.json"
+      - name: FORK-ONLY FAULT - break the first proposal to exercise repair
+        run: |
+          jq '.edits[0].after = "from identity.missing import Auth"' "$RUNNER_TEMP/proposal.json" > "$RUNNER_TEMP/broken.json"
+          mv "$RUNNER_TEMP/broken.json" "$RUNNER_TEMP/proposal.json"
       - id: apply
         run: python3 maintenance/updater.py apply "$RUNNER_TEMP/in/evidence/evidence.json" "$RUNNER_TEMP/proposal.json"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
