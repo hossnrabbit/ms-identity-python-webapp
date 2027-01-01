@@ -1,63 +1,213 @@
-name: Maintain Flask identity dependency
-on: workflow_dispatch
+name: Maintain identity dependency
+on:
+  schedule:
+    - cron: '23 9 * * 1'
+  workflow_dispatch:
+
 permissions:
   contents: read
-  pull-requests: read
+
 concurrency:
-  group: maintenance-update
+  group: maintenance-update-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  plan:
+  discover:
+    # Other branches of the test fork may rehearse everything except publication.
     if: >-
-      github.ref == 'refs/heads/main' && github.event.repository.default_branch == 'main' &&
-      ((github.repository == 'Azure-Samples/ms-identity-python-webapp' && !github.event.repository.fork) ||
-       (github.repository == 'hossnrabbit/ms-identity-python-webapp' && github.event.repository.fork && vars.FORK_VALIDATION == 'enabled'))
+      (github.repository == 'Azure-Samples/ms-identity-python-webapp' && github.ref == 'refs/heads/main') ||
+      github.repository == 'hossnrabbit/ms-identity-python-webapp'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
-      status: ${{ steps.plan.outputs.status }}
-      digest: ${{ steps.plan.outputs.digest }}
+      status: ${{ steps.discover.outputs.status }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-      - id: plan
-        run: python3 maintenance/updater.py
+      - name: Find verified newer releases and overlapping PRs
+        id: discover
         env:
           GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 maintenance/updater.py discover "$RUNNER_TEMP/evidence.json"
+          jq -r '"Status: \(.status)\(if .pr then " with #\(.pr)" else "" end). Current helper: \(.current.version)."' \
+            "$RUNNER_TEMP/evidence.json" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: evidence
+          path: ${{ runner.temp }}/evidence.json
+          if-no-files-found: error
+          retention-days: 14
+
+  probe:
+    needs: discover
+    if: needs.discover.outputs.status == 'update'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: evidence
+          path: ${{ runner.temp }}
+      - run: pipx install pip-audit==2.9.0
+      - name: Test dependency-only candidates and collect API evidence
+        run: python maintenance/checks.py probe "$RUNNER_TEMP/probe" --evidence "$RUNNER_TEMP/evidence.json"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: probe
+          path: ${{ runner.temp }}/probe
+          if-no-files-found: error
+          retention-days: 14
+
+  propose:
+    needs: probe
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      copilot-requests: write
+    outputs:
+      tree: ${{ steps.apply.outputs.tree }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: '{evidence,probe}'
+          path: ${{ runner.temp }}/in
+      - name: AI planner, then separate AI implementer
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: >-
+          python3 maintenance/agents.py "$RUNNER_TEMP/in/evidence/evidence.json"
+          "$RUNNER_TEMP/in/probe" "$RUNNER_TEMP/proposal.json"
+      - id: apply
+        run: python3 maintenance/updater.py apply "$RUNNER_TEMP/in/evidence/evidence.json" "$RUNNER_TEMP/proposal.json"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: proposal
+          path: ${{ runner.temp }}/proposal.json
+          if-no-files-found: error
+          retention-days: 14
+
+  recheck:
+    needs: propose
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    outputs:
+      status: ${{ steps.recheck.outputs.status }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: '{evidence,proposal}'
+          path: ${{ runner.temp }}/in
+          merge-multiple: true
+      - run: pipx install pip-audit==2.9.0
+      - name: Reproduce the proposal
+        env:
+          TREE: ${{ needs.propose.outputs.tree }}
+        run: python maintenance/updater.py apply "$RUNNER_TEMP/in/evidence.json" "$RUNNER_TEMP/in/proposal.json"
+      - name: Test the proposal
+        id: recheck
+        run: |
+          python maintenance/checks.py recheck "$RUNNER_TEMP/recheck" --base "$GITHUB_SHA"
+          echo "status=$(jq -er .status "$RUNNER_TEMP/recheck/result.json")" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: recheck
+          path: ${{ runner.temp }}/recheck
+          if-no-files-found: error
+          retention-days: 14
+
+  repair:
+    needs: recheck
+    if: needs.recheck.outputs.status == 'failed'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      copilot-requests: write
+    outputs:
+      tree: ${{ steps.apply.outputs.tree }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          path: ${{ runner.temp }}/in
+      - name: One repair attempt from the actual failures
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: >-
+          python3 maintenance/agents.py "$RUNNER_TEMP/in/evidence/evidence.json"
+          "$RUNNER_TEMP/in/probe" "$RUNNER_TEMP/proposal.json"
+          --previous "$RUNNER_TEMP/in/proposal/proposal.json" --recheck "$RUNNER_TEMP/in/recheck/result.json"
+      - id: apply
+        run: python3 maintenance/updater.py apply "$RUNNER_TEMP/in/evidence/evidence.json" "$RUNNER_TEMP/proposal.json"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: repaired-proposal
+          path: ${{ runner.temp }}/proposal.json
+          if-no-files-found: error
+          retention-days: 14
+
   validate:
-    needs: plan
-    if: needs.plan.outputs.status == 'update'
+    needs: [propose, recheck, repair]
+    if: >-
+      !cancelled() && (needs.recheck.outputs.status == 'passed' || needs.repair.result == 'success')
     uses: ./.github/workflows/sample.yml
     with:
-      digest: ${{ needs.plan.outputs.digest }}
+      proposal: ${{ needs.repair.result == 'success' && 'repaired-proposal' || 'proposal' }}
+      tree: ${{ needs.repair.outputs.tree || needs.propose.outputs.tree }}
+
   publish:
-    needs: [plan, validate]
+    needs: [propose, repair, validate]
+    if: "!cancelled() && needs.validate.result == 'success' && github.ref == 'refs/heads/main'"
     runs-on: ubuntu-latest
-    environment: maintenance-publication
-    env:
-      EXPECTED_APP: ${{ github.event.repository.fork && 'id4s-sample-maintenance-fork-test' || 'id4s-sample-maintenance-automation' }}
+    timeout-minutes: 10
+    environment: maintenance-publisher
+    permissions:
+      contents: read
+      pull-requests: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: ${{ github.sha }}
           persist-credentials: false
-      - id: candidate
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: ${{ needs.repair.result == 'success' && '{evidence,repaired-proposal}' || '{evidence,proposal}' }}
+          path: ${{ runner.temp }}/in
+          merge-multiple: true
+      - name: Recheck release evidence, overlap and the exact validated tree
+        id: verify
         env:
           GH_TOKEN: ${{ github.token }}
-          DIGEST: ${{ needs.plan.outputs.digest }}
+          TREE: ${{ needs.repair.outputs.tree || needs.propose.outputs.tree }}
         run: |
-          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
-          python3 maintenance/updater.py --apply
-          if git diff --quiet; then exit 0; fi
-          test "$(git diff --name-only)" = requirements.txt
-          echo "$DIGEST  requirements.txt" | sha256sum --check
-          git config user.name "${EXPECTED_APP}[bot]"
-          git config user.email "${EXPECTED_APP}[bot]@users.noreply.github.com"
-          git add -- requirements.txt
-          git commit -m 'Update Flask identity helper to verified source revision'
-      - id: app
-        if: steps.candidate.outputs.status == 'update'
+          test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$GITHUB_SHA"
+          python3 maintenance/updater.py publishable "$RUNNER_TEMP/in/evidence.json" "$RUNNER_TEMP/in/proposal.json"
+          python3 maintenance/updater.py apply "$RUNNER_TEMP/in/evidence.json" "$RUNNER_TEMP/in/proposal.json"
+      - name: Mint a token for this repository only
+        id: app
+        if: steps.verify.outputs.status == 'update'
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc
         with:
           client-id: ${{ vars.MAINTENANCE_APP_CLIENT_ID }}
@@ -66,18 +216,29 @@ jobs:
           repositories: ms-identity-python-webapp
           permission-contents: write
           permission-pull-requests: write
-      - name: Push and open PR only in this repository
-        if: steps.candidate.outputs.status == 'update'
+      - name: Push the validated tree and open a PR in this repository
+        if: steps.verify.outputs.status == 'update'
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           APP_SLUG: ${{ steps.app.outputs.app-slug }}
-          VERSION: ${{ steps.candidate.outputs.version }}
-          SOURCE: ${{ steps.candidate.outputs.source }}
-          RECOMMENDATION: ${{ steps.candidate.outputs.recommendation }}
+          UPSTREAM_APP: id4s-sample-maintenance-automation
+          FORK_APP: ${{ vars.FORK_MAINTENANCE_APP_SLUG }}
+          TREE: ${{ steps.verify.outputs.tree }}
         run: |
-          test "$APP_SLUG" = "$EXPECTED_APP"
-          branch="maintenance/identity-$SOURCE"
+          if [ "$GITHUB_REPOSITORY" = Azure-Samples/ms-identity-python-webapp ]; then
+            test "$APP_SLUG" = "$UPSTREAM_APP"
+          else
+            test -n "$FORK_APP"
+            test "$APP_SLUG" = "$FORK_APP"
+            test "$APP_SLUG" != "$UPSTREAM_APP"
+          fi
+          git config user.name "${APP_SLUG}[bot]"
+          git config user.email "$(gh api "users/${APP_SLUG}%5Bbot%5D" --jq .id)+${APP_SLUG}[bot]@users.noreply.github.com"
+          branch="maintenance/identity-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          git switch -c "$branch"
+          git commit -m 'Update Flask identity helper' -m 'Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>'
+          test "$(git rev-parse 'HEAD^{tree}')" = "$TREE"
+          test "$(git rev-parse HEAD^)" = "$GITHUB_SHA"
           git -c credential.helper= -c 'credential.helper=!gh auth git-credential' push origin "HEAD:refs/heads/$branch"
           gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$branch" \
-            --title "Update Flask identity helper to $VERSION" \
-            --body "Validated against $GITHUB_SHA. [Maintainer recommendation](https://github.com/Azure-Samples/ms-identity-python/blob/$RECOMMENDATION/README.md); [source](https://github.com/Azure-Samples/ms-identity-python/commit/$SOURCE). [Validation run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID). Protected live validation requires owner approval."
+            --title 'Update Flask identity helper' --body-file "$RUNNER_TEMP/in/body.md" | tee -a "$GITHUB_STEP_SUMMARY"

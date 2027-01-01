@@ -3,13 +3,17 @@ on:
   pull_request:
   workflow_call:
     inputs:
-      digest:
+      proposal:
+        description: Artifact holding the proposal to validate
+        type: string
+        required: true
+      tree:
+        description: Git tree the proposal must produce
         type: string
         required: true
 
 permissions:
   contents: read
-  pull-requests: read
 
 jobs:
   flask:
@@ -18,44 +22,38 @@ jobs:
       matrix:
         python: ['3.8', '3.9', '3.10', '3.11', '3.12', '3.13', '3.14']
     runs-on: ubuntu-22.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
         with:
           python-version: ${{ matrix.python }}
-      - name: Independently reconstruct and verify candidate
-        if: inputs.digest != ''
-        env:
-          GH_TOKEN: ${{ github.token }}
-          DIGEST: ${{ inputs.digest }}
-        run: |
-          python maintenance/updater.py --apply
-          echo "$DIGEST  requirements.txt" | sha256sum --check
-          test "$(git diff --name-only)" = requirements.txt
-      - name: Install and build
-        id: build
-        run: |
-          python -m pip install -r requirements.txt pytest
-          python -m pip check
-          python -m compileall -q app.py app_config.py
-      - name: Flask route scenarios
-        id: routes
-        run: python -m pytest -q test_app.py::test_login_attempt_should_render_its_template test_app.py::test_callback_session_api_and_logout --junitxml=results/routes.xml
-      - name: Offline planner scenarios
-        id: planner
-        if: '!cancelled()'
-        run: python -m pytest -q maintenance/test_updater.py::PlannerTests --junitxml=results/planner.xml
-      - name: Record scenario outcomes even on setup failure
-        if: always()
-        run: |
-          mkdir -p results
-          printf 'build=%s\nroutes=%s\nplanner=%s\n' '${{ steps.build.outcome }}' '${{ steps.routes.outcome }}' '${{ steps.planner.outcome }}' > results/outcomes.txt
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        if: always()
+      - run: pipx install pip-audit==2.9.0
+      - name: Maintenance tooling tests
+        run: python -m unittest maintenance.test_maintenance
+      - if: inputs.proposal != ''
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          name: scenarios-${{ matrix.python }}
+          pattern: '{evidence,${{ inputs.proposal }}}'
+          path: ${{ runner.temp }}/in
+          merge-multiple: true
+      - name: Reproduce the exact candidate
+        if: inputs.proposal != ''
+        env:
+          TREE: ${{ inputs.tree }}
+        run: python maintenance/updater.py apply "$RUNNER_TEMP/in/evidence.json" "$RUNNER_TEMP/in/proposal.json"
+      - name: Build, test, and compare production advisories with the exact base
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.sha }}
+        run: python maintenance/checks.py verify results --base "$BASE"
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: results-${{ matrix.python }}
           path: results/
-          if-no-files-found: error
+          if-no-files-found: warn
+          retention-days: 14
